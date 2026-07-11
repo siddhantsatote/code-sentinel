@@ -34,118 +34,13 @@ const SEVERITY_META: Record<Severity, { label: string; color: string; ring: stri
 };
 
 const SAMPLE_TARGETS = [
-  "api.acme-bank.internal",
-  "github.com/orgs/nova-labs",
-  "shop.pretzel.dev",
-  "10.0.14.221/24",
+  "https://github.com/siddhantsatote/aetheron.git",
+  "https://github.com/psf/requests",
+  "https://github.com/pallets/flask",
+  "https://github.com/django/django",
 ];
 
-const RUNBOOK: Array<Omit<Finding, "timestamp"> & { delay: number; log: string[] }> = [
-  {
-    id: "F-01",
-    delay: 900,
-    tool: "dep-scan",
-    title: "Vulnerable transitive: lodash <4.17.21 (prototype pollution)",
-    severity: "medium",
-    location: "package-lock.json → lodash@4.17.15",
-    description: "Dependency scan surfaced a known prototype-pollution CVE reachable through the auth middleware's deep-merge call.",
-    recommendation: "Pin lodash ≥ 4.17.21 and add a resolutions override; add a test that freezes Object.prototype in CI.",
-    log: [
-      "PLAN → dep-scan first: cheap, high signal on any codebase.",
-      "TOOL dep-scan running against lockfile…",
-      "RESULT 1 medium in lodash@4.17.15 (CVE-2020-8203).",
-    ],
-  },
-  {
-    id: "F-02",
-    delay: 1600,
-    tool: "secret-scan",
-    title: "AWS access key committed in infra/terraform.tfvars",
-    severity: "critical",
-    location: "infra/terraform.tfvars:14",
-    description: "Long-lived IAM key with s3:* and iam:PassRole discovered in git history at commit a91f2c3. Key is still active per STS probe.",
-    recommendation: "Rotate the key immediately, purge from history (git-filter-repo), enforce push-protection, move to OIDC-federated deploys.",
-    chainsTo: ["F-04"],
-    log: [
-      "PLAN → secret-scan next; leaked creds compound with any exposed endpoint.",
-      "TOOL secret-scan (entropy + regex) across 4,812 files, 312 commits…",
-      "RESULT ⚠ AKIA-prefixed key, entropy 4.9, matched against STS: ACTIVE.",
-    ],
-  },
-  {
-    id: "F-03",
-    delay: 2300,
-    tool: "sast",
-    title: "SQL injection in /api/reports search parameter",
-    severity: "high",
-    location: "src/server/routes/reports.ts:57",
-    description: "User-controlled `q` is concatenated into a raw SQL string. Parameterization is bypassed on the search path.",
-    recommendation: "Replace string concat with a parameterized query (pg placeholders) and add a Zod schema for the query object.",
-    log: [
-      "PLAN → SAST on server routes; look for unvalidated sinks.",
-      "TOOL semgrep ruleset: taint-tracking + sql-string-concat…",
-      "RESULT taint from req.query.q → db.raw() with no sanitizer.",
-    ],
-  },
-  {
-    id: "F-04",
-    delay: 3200,
-    tool: "dynamic-probe",
-    title: "IDOR: /api/v1/users/:id returns any profile with a valid token",
-    severity: "critical",
-    location: "GET https://api.target/api/v1/users/{id}",
-    description: "With a low-priv user's bearer token, iterating :id from 1000→1010 returned full profile PII for accounts the caller does not own (200 OK, expected payload shape).",
-    recommendation: "Enforce authorization at the resource layer — check ownership or role on every read. Add a contract test that low-priv tokens receive 403 for foreign IDs.",
-    chainsTo: ["F-02"],
-    log: [
-      "PLAN → probe /users/:id with lower-priv token, then unauth.",
-      "TOOL dynamic-probe: 11 IDs, read-only GETs only.",
-      "RESULT 11/11 returned 200 with full record. Auth bypass confirmed.",
-      "CHAIN F-04 + F-02 → attacker with leaked AWS key can also enumerate PII via API. Blast radius = full user table.",
-    ],
-  },
-  {
-    id: "F-05",
-    delay: 4000,
-    tool: "config-audit",
-    title: "CORS allows * with credentials on /api/*",
-    severity: "high",
-    location: "src/server/middleware/cors.ts",
-    description: "`Access-Control-Allow-Origin: *` is served alongside `Allow-Credentials: true`, letting any origin ride a logged-in session.",
-    recommendation: "Set an explicit allow-list of origins; never combine wildcard origin with credentials.",
-    log: [
-      "PLAN → config audit for headers and cookies.",
-      "TOOL header-scan of /api routes…",
-      "RESULT ACAO=* with credentials on 14 routes.",
-    ],
-  },
-  {
-    id: "F-06",
-    delay: 4700,
-    tool: "config-audit",
-    title: "Session cookie missing Secure and SameSite",
-    severity: "low",
-    location: "Set-Cookie: sid=…",
-    description: "Defense-in-depth: cookie set without Secure or SameSite, permitting cross-site inclusion on downgrade.",
-    recommendation: "Set `Secure; HttpOnly; SameSite=Lax` (or Strict) and scope to the auth origin.",
-    log: [
-      "RESULT cookie flags weak; low on its own.",
-    ],
-  },
-  {
-    id: "F-07",
-    delay: 5400,
-    tool: "meta",
-    title: "Investigation budget exhausted — stopping",
-    severity: "info",
-    location: "codebreaker://session",
-    description: "6 findings across 4 tool categories. Two chains identified. Further probes would be speculative.",
-    recommendation: "Ship the dossier; re-run after fixes land, focusing on the /api authorization layer.",
-    log: [
-      "STOP → signal over noise. Ending run.",
-    ],
-  },
-];
+const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 function useTicker(active: boolean) {
   const [tick, setTick] = useState(0);
@@ -158,14 +53,16 @@ function useTicker(active: boolean) {
 }
 
 function Console() {
-  const [target, setTarget] = useState("api.acme-bank.internal");
+  const [target, setTarget] = useState("https://github.com/expressjs/express");
   const [running, setRunning] = useState(false);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [log, setLog] = useState<LogLine[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [filter, setFilter] = useState<Severity | "all">("all");
   const [startedAt, setStartedAt] = useState<number | null>(null);
-  const timers = useRef<number[]>([]);
+  const [manifestContent, setManifestContent] = useState("");
+  const [targetBaseUrl, setTargetBaseUrl] = useState("");
+  const sseRef = useRef<EventSource | null>(null);
   const tick = useTicker(running);
 
   const elapsed = useMemo(() => {
@@ -185,8 +82,10 @@ function Console() {
   const selectedFinding = findings.find((f) => f.id === selected) ?? filtered[0];
 
   function reset() {
-    timers.current.forEach((id) => window.clearTimeout(id));
-    timers.current = [];
+    if (sseRef.current) {
+      sseRef.current.close();
+      sseRef.current = null;
+    }
     setFindings([]);
     setLog([]);
     setSelected(null);
@@ -194,48 +93,104 @@ function Console() {
     setRunning(false);
   }
 
-  function start() {
+  async function start() {
     reset();
     const t0 = Date.now();
     setStartedAt(t0);
     setRunning(true);
     setLog([{ t: 0, kind: "plan", text: `> codebreaker init  target=${target}  mode=readonly` }]);
 
-    RUNBOOK.forEach((step) => {
-      const id = window.setTimeout(() => {
-        setLog((prev) => [
-          ...prev,
-          ...step.log.map((text) => ({
-            t: Date.now() - t0,
-            kind: text.startsWith("PLAN") ? "plan"
-              : text.startsWith("TOOL") ? "tool"
-              : text.startsWith("CHAIN") ? "chain"
-              : text.startsWith("STOP") ? "stop"
-              : "result",
-            text,
-          } as LogLine)),
-        ]);
-        if (step.tool !== "meta") {
-          const f: Finding = { ...step, timestamp: Date.now() };
-          setFindings((prev) => [...prev, f]);
-          setSelected((cur) => cur ?? f.id);
+    try {
+      const resp = await fetch(`${API_BASE}/api/scan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo_url: target,
+          manifest_content: manifestContent,
+          target_base_url: targetBaseUrl,
+        }),
+      });
+      if (!resp.ok) throw new Error(`API returned ${resp.status}`);
+      const data = await resp.json();
+      const scanId = data.scan_id;
+
+      const evtSource = new EventSource(`${API_BASE}/api/scan/${scanId}/stream`);
+      sseRef.current = evtSource;
+
+      const t0ms = Date.now();
+      evtSource.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          const elapsed = Date.now() - t0ms;
+
+          if (msg.type === "reasoning") {
+            setLog((prev) => [...prev, { t: elapsed, kind: "plan", text: msg.data.text }]);
+          } else if (msg.type === "tool_call") {
+            const inputStr = JSON.stringify(msg.data.input).slice(0, 120);
+            setLog((prev) => [...prev, { t: elapsed, kind: "tool", text: `TOOL ${msg.data.tool} ${inputStr}` }]);
+          } else if (msg.type === "tool_result") {
+            setLog((prev) => [...prev, { t: elapsed, kind: "result", text: `RESULT ${msg.data.tool} completed` }]);
+          } else if (msg.type === "finding") {
+            const f: Finding = {
+              id: msg.data.id || `F-${Math.random().toString(36).slice(2, 8)}`,
+              title: msg.data.title,
+              severity: msg.data.severity,
+              location: msg.data.location || "",
+              description: msg.data.description || "",
+              recommendation: msg.data.recommendation || "",
+              tool: msg.data.tool,
+              chainsTo: msg.data.chainsTo || [],
+              timestamp: elapsed,
+            };
+            setFindings((prev) => {
+              const exists = prev.find((x) => x.id === f.id);
+              if (exists) {
+                return prev.map((x) => x.id === f.id ? { ...x, chainsTo: f.chainsTo } : x);
+              }
+              return [...prev, f];
+            });
+            setSelected((cur) => cur ?? f.id);
+            setLog((prev) => [...prev, { t: elapsed, kind: "result", text: `FINDING [${msg.data.severity}] ${msg.data.title}` }]);
+          } else if (msg.type === "done") {
+            setLog((prev) => [...prev, { t: elapsed, kind: "stop", text: `STOP scan complete. ${msg.data.findings_count} findings.` }]);
+            setRunning(false);
+            evtSource.close();
+            sseRef.current = null;
+          } else if (msg.type === "error") {
+            setLog((prev) => [...prev, { t: elapsed, kind: "stop", text: `ERROR ${msg.data.text}` }]);
+            setRunning(false);
+            evtSource.close();
+            sseRef.current = null;
+          }
+        } catch (e) {
+          console.error("SSE parse error", e);
         }
-        if (step.delay >= RUNBOOK[RUNBOOK.length - 1].delay) {
-          setRunning(false);
-        }
-      }, step.delay);
-      timers.current.push(id);
-    });
+      };
+
+      evtSource.onerror = () => {
+        setRunning(false);
+        evtSource.close();
+        sseRef.current = null;
+      };
+    } catch (e) {
+      setLog((prev) => [...prev, { t: Date.now(), kind: "stop", text: `ERROR could not reach backend: ${e}` }]);
+      setRunning(false);
+    }
   }
 
-  useEffect(() => () => timers.current.forEach((id) => window.clearTimeout(id)), []);
+  useEffect(() => () => { if (sseRef.current) sseRef.current.close(); }, []);
 
   return (
     <main className="min-h-screen">
       <Header elapsed={elapsed} running={running} />
 
       <div className="mx-auto max-w-[1400px] px-6 pb-24">
-        <Intake target={target} setTarget={setTarget} running={running} onStart={start} onReset={reset} />
+        <IntakeInner
+          target={target} setTarget={setTarget}
+          running={running} onStart={start} onReset={reset}
+          manifestContent={manifestContent} setManifestContent={setManifestContent}
+          targetBaseUrl={targetBaseUrl} setTargetBaseUrl={setTargetBaseUrl}
+        />
 
         <SeverityStrip counts={counts} total={findings.length} filter={filter} setFilter={setFilter} />
 
@@ -306,9 +261,31 @@ function Ticker() {
   );
 }
 
+function IntakeInner({ target, setTarget, running, onStart, onReset, manifestContent, setManifestContent, targetBaseUrl, setTargetBaseUrl }: {
+  target: string; setTarget: (v: string) => void;
+  running: boolean; onStart: () => void; onReset: () => void;
+  manifestContent: string; setManifestContent: (v: string) => void;
+  targetBaseUrl: string; setTargetBaseUrl: (v: string) => void;
+}) {
+  const [opId, setOpId] = useState("---");
+  useEffect(() => {
+    setOpId(`CB-${new Date().getFullYear()}-${String(Math.floor(Math.random() * 900) + 100)}`);
+  }, []);
+  return <Intake target={target} setTarget={setTarget} running={running} onStart={onStart} onReset={onReset}
+    manifestContent={manifestContent} setManifestContent={setManifestContent}
+    targetBaseUrl={targetBaseUrl} setTargetBaseUrl={setTargetBaseUrl} opId={opId} />;
+}
+
 function Intake({
   target, setTarget, running, onStart, onReset,
-}: { target: string; setTarget: (v: string) => void; running: boolean; onStart: () => void; onReset: () => void }) {
+  manifestContent, setManifestContent, targetBaseUrl, setTargetBaseUrl, opId,
+}: {
+  target: string; setTarget: (v: string) => void;
+  running: boolean; onStart: () => void; onReset: () => void;
+  manifestContent: string; setManifestContent: (v: string) => void;
+  targetBaseUrl: string; setTargetBaseUrl: (v: string) => void;
+  opId: string;
+}) {
   return (
     <section className="panel relative mt-6 overflow-hidden p-6">
       {running && <div className="sweep absolute inset-0 pointer-events-none" />}
@@ -316,7 +293,7 @@ function Intake({
         <div>
           <div className="flex items-center gap-3">
             <span className="stamp text-critical">Case File · Draft</span>
-            <span className="chip">op-id CB-{new Date().getFullYear()}-{String(Math.floor(Math.random() * 900) + 100)}</span>
+            <span className="chip">op-id {opId}</span>
           </div>
           <h1 className="mt-4 font-display text-3xl leading-tight md:text-4xl">
             Investigate a target the way an attacker would.
@@ -361,6 +338,32 @@ function Intake({
                 {s}
               </button>
             ))}
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+            <label className="panel flex items-center gap-3 px-4 py-3">
+              <span className="mono text-info text-xs">↗</span>
+              <input
+                value={targetBaseUrl}
+                onChange={(e) => setTargetBaseUrl(e.target.value)}
+                disabled={running}
+                className="mono flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/70"
+                placeholder="target base URL (for dynamic probes)"
+                aria-label="Target base URL"
+              />
+            </label>
+            <label className="panel flex items-center gap-3 px-4 py-3">
+              <span className="mono text-warn text-xs">{ }</span>
+              <textarea
+                value={manifestContent}
+                onChange={(e) => setManifestContent(e.target.value)}
+                disabled={running}
+                className="mono flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/70 resize-none"
+                placeholder="paste requirements.txt or package.json content"
+                aria-label="Manifest content"
+                rows={1}
+              />
+            </label>
           </div>
         </div>
 
@@ -450,7 +453,7 @@ function FindingsList({
                         <span className="mono text-[10px] text-muted-foreground">· {f.id} · {f.tool}</span>
                       </div>
                       <div className="mt-1 truncate text-sm font-medium">{f.title}</div>
-                      <div className="mono mt-1 truncate text-[11px] text-muted-foreground">{f.location}</div>
+                      <div className="mono mt-1 text-[11px] text-muted-foreground truncate">{f.location}</div>
                     </div>
                   </div>
                 </button>
@@ -581,10 +584,11 @@ function AgentLog({ log, running }: { log: LogLine[]; running: boolean }) {
             : l.kind === "chain" ? "text-warn"
             : l.kind === "stop" ? "text-critical"
             : "text-foreground/85";
+          const displayText = l.kind === "plan" ? summarizeLine(l.text) : l.text;
           return (
             <div key={i} className="flex gap-3 py-0.5">
               <span className="text-muted-foreground/60 shrink-0">{fmt(l.t)}</span>
-              <span className={color}>{l.text}</span>
+              <span className={`${color} min-w-0 break-words whitespace-pre-wrap`}>{displayText}</span>
             </div>
           );
         })}
@@ -596,6 +600,68 @@ function AgentLog({ log, running }: { log: LogLine[]; running: boolean }) {
       </div>
     </section>
   );
+}
+
+function summarizeLine(text: string): string {
+  if (text.length <= 160) return text;
+  const trimmed = text.slice(0, 160).replace(/\s+\S*$/, "");
+  return trimmed + " …";
+}
+
+function buildImpactDescription(source: Finding, targets: Finding[]): string {
+  const maxSeverity = targets.reduce((max, t) => {
+    const order = ["info", "low", "medium", "high", "critical"];
+    return order.indexOf(t.severity) > order.indexOf(max) ? t.severity : max;
+  }, source.severity);
+
+  const sourceCategory = categorizeFinding(source);
+  const targetCategories = targets.map(categorizeFinding);
+  const allCategories = [sourceCategory, ...targetCategories];
+
+  const hasSecret = allCategories.includes("secret");
+  const hasDependency = allCategories.includes("dependency");
+  const hasSast = allCategories.includes("sast");
+  const hasConfig = allCategories.includes("config");
+
+  if (hasSecret && hasDependency) {
+    return `A leaked credential (${source.title}) combined with a vulnerable dependency (${targets[0].title}) allows an attacker to authenticate and exploit known CVEs — escalating from no access to full system compromise.`;
+  }
+  if (hasSecret && hasSast) {
+    return `A hardcoded secret (${source.title}) plus a code-level flaw (${targets[0].title}) means an attacker can extract credentials from source and chain them with the vulnerability for privileged access.`;
+  }
+  if (hasDependency && hasSast) {
+    return `A vulnerable dependency (${source.title}) paired with unsafe code patterns (${targets[0].title}) creates a remote execution path — the dependency provides the entry point, the code flaw provides the trigger.`;
+  }
+  if (hasConfig && hasDependency) {
+    return `A misconfiguration (${source.title}) exposes an attack surface that a vulnerable dependency (${targets[0].title}) can be leveraged against — turning a low-severity config issue into exploitable access.`;
+  }
+  if (hasConfig && hasSast) {
+    return `An insecure configuration (${source.title}) combined with a code vulnerability (${targets[0].title}) bypasses intended security boundaries — the config removes guards that the code flaw would otherwise be contained by.`;
+  }
+  if (hasSecret) {
+    return `The exposed credential (${source.title}) can be used to authenticate directly, granting the attacker the same access as the credential owner. Rotate immediately and audit access logs.`;
+  }
+  if (hasDependency) {
+    return `The vulnerable dependency (${source.title}) has known exploits in the wild. An attacker can use public CVE tooling to trigger ${targets[0]?.title || "associated vulnerabilities"} and escalate privileges.`;
+  }
+  if (hasSast) {
+    return `The code-level issue (${source.title}) can be chained with ${targets[0]?.title || "downstream weaknesses"} — together they bypass input validation and authorization checks that would block each individually.`;
+  }
+  if (hasConfig) {
+    return `The misconfiguration (${source.title}) weakens the security posture, enabling ${targets[0]?.title || "further exploitation"} that would otherwise be mitigated by proper hardening.`;
+  }
+
+  const sevLabel = maxSeverity.toUpperCase();
+  return `These findings compound: ${source.title} provides initial access, and ${targets.map(t => t.title).join(" + ")} extends the attack chain to ${sevLabel} severity. An attacker can chain these sequentially to reach privileged resources.`;
+}
+
+function categorizeFinding(f: Finding): string {
+  const t = f.tool.toLowerCase();
+  if (t.includes("gitleaks") || f.title.toLowerCase().includes("secret") || f.title.toLowerCase().includes("leak") || f.title.toLowerCase().includes("credential") || f.title.toLowerCase().includes("hardcoded")) return "secret";
+  if (t.includes("osv") || t.includes("dependency") || f.title.toLowerCase().includes("dependency") || f.title.toLowerCase().includes("vulnerable")) return "dependency";
+  if (t.includes("semgrep") || t.includes("sast") || f.title.toLowerCase().includes("injection") || f.title.toLowerCase().includes("traversal") || f.title.toLowerCase().includes("xss")) return "sast";
+  if (t.includes("authz") || f.title.toLowerCase().includes("config") || f.title.toLowerCase().includes("missing") || f.title.toLowerCase().includes("insecure")) return "config";
+  return "other";
 }
 
 function fmt(ms: number) {
@@ -655,9 +721,7 @@ function EvidenceChain({ findings, onSelect }: { findings: Finding[]; onSelect: 
               ))}
               <div className="mt-4 rounded-md border border-critical/40 bg-critical/5 p-3 text-xs text-foreground/90">
                 <span className="mono text-[10px] uppercase tracking-[0.18em] text-critical">Impact</span>
-                <p className="mt-1">
-                  Chained severity elevates to <b className="text-critical">CRITICAL</b>. An unauthenticated attacker gains a path to privileged data without any single finding being individually exploitable at that level.
-                </p>
+                <p className="mt-1">{buildImpactDescription(f, targets)}</p>
               </div>
             </article>
           );
