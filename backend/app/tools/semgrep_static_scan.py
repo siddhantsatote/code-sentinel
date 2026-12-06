@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import json
 import shutil
 import subprocess
@@ -31,10 +32,10 @@ class SemgrepStaticScan(Tool):
         }
 
     async def run(self, target: str, **kwargs: Any) -> list[dict]:
-        repo_path = kwargs.get("repo_path", target)
+        repo_path = kwargs.get("repo_path", "")
         path = Path(repo_path)
 
-        if not path.exists():
+        if not repo_path or not path.exists():
             return [{
                 "tool": self.name,
                 "title": "Repository path not found",
@@ -63,7 +64,8 @@ class SemgrepStaticScan(Tool):
             }]
 
         try:
-            result = subprocess.run(
+            result = await asyncio.to_thread(
+                subprocess.run,
                 [semgrep_path, "scan", "--config", "auto", "--json", "--quiet", str(path)],
                 capture_output=True, text=True, timeout=300,
             )
@@ -101,6 +103,17 @@ class SemgrepStaticScan(Tool):
         findings = []
         try:
             data = json.loads(result.stdout)
+            if result.returncode not in (0, 1):
+                errors = "; ".join(str(e.get("message", "")) for e in data.get("errors", []))
+                return [{
+                    "tool": self.name,
+                    "title": "Static scan failed",
+                    "severity": "info",
+                    "description": f"semgrep exited {result.returncode}: {(errors or result.stderr)[-300:]}",
+                    "location": "",
+                    "recommendation": "This code was NOT statically analysed.",
+                    "raw": "",
+                }]
             for r in data.get("results", []):
                 severity = self._map_severity(r.get("extra", {}).get("severity", "INFO"))
                 findings.append({
@@ -117,7 +130,7 @@ class SemgrepStaticScan(Tool):
                 "tool": self.name,
                 "title": "Semgrep output parse error",
                 "severity": "info",
-                "description": f"Could not parse semgrep JSON output: {e}",
+                "description": f"semgrep exited {result.returncode} without readable output, so nothing was analysed: {result.stderr[-300:]}",
                 "location": "",
                 "recommendation": "Run semgrep manually to verify output format.",
                 "raw": str(e),

@@ -55,6 +55,19 @@ class AuthzProbe(Tool):
 
         findings = []
         async with httpx.AsyncClient(timeout=15, verify=False) as client:
+            try:
+                await client.get(base_url)
+            except Exception as e:
+                return [{
+                    "tool": self.name,
+                    "title": "Target unreachable",
+                    "severity": "info",
+                    "description": f"Could not connect to {base_url}, so no endpoint was tested: {type(e).__name__}",
+                    "location": base_url,
+                    "recommendation": "Check the base URL and try again.",
+                    "raw": "",
+                }]
+
             for ep in endpoints:
                 url = base_url.rstrip("/") + "/" + ep.lstrip("/")
 
@@ -76,7 +89,7 @@ class AuthzProbe(Tool):
                 "tool": self.name,
                 "title": "No authorization issues detected",
                 "severity": "info",
-                "description": f"Tested {len(endpoints)} endpoints with auth bypass probes. All endpoints properly rejected unauthorized access.",
+                "description": f"Tested {len(endpoints)} endpoints with auth bypass probes. None returned a successful response. This does not prove the API is secure.",
                 "location": base_url,
                 "recommendation": "Continue monitoring. Consider rate limiting and audit logging.",
                 "raw": "",

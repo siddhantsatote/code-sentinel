@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import json
 import os
 import shutil
@@ -35,11 +36,8 @@ class GitleaksSecretScan(Tool):
     async def run(self, target: str, **kwargs: Any) -> list[dict]:
         repo_path = kwargs.get("repo_path", "")
 
-        if not repo_path:
-            repo_path = target
-
         path = Path(repo_path)
-        if not path.exists():
+        if not repo_path or not path.exists():
             return [{
                 "tool": self.name,
                 "title": "Repository path not found",
@@ -67,11 +65,16 @@ class GitleaksSecretScan(Tool):
                 "raw": "",
             }]
 
+        report_dir = tempfile.mkdtemp(prefix="gl_")
+        report = Path(report_dir) / "report.json"
         try:
-            result = subprocess.run(
-                [gitleaks_path, "detect", "--source", str(path), "--report-format", "json", "--no-git", "--no-banner"],
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [gitleaks_path, "detect", "--source", str(path), "--report-format", "json",
+                 "--report-path", str(report), "--redact", "--no-git", "--no-banner"],
                 capture_output=True, text=True, timeout=120,
             )
+            report_text = report.read_text(encoding="utf-8") if report.exists() else ""
         except FileNotFoundError:
             return [{
                 "tool": self.name,
@@ -103,25 +106,39 @@ class GitleaksSecretScan(Tool):
                 "raw": str(e),
             }]
 
+        finally:
+            shutil.rmtree(report_dir, ignore_errors=True)
+
+        # gitleaks exits 0 when clean and 1 when it finds leaks (or hits some errors)
+        try:
+            leaks = json.loads(report_text)
+        except json.JSONDecodeError:
+            return [{
+                "tool": self.name,
+                "title": "Secret scan failed",
+                "severity": "info",
+                "description": f"gitleaks exited {result.returncode} without a readable report: {result.stderr[-300:]}",
+                "location": "",
+                "recommendation": "This repository was NOT checked for secrets.",
+                "raw": "",
+            }]
+
         findings = []
-        if result.stdout:
+        for leak in leaks or []:
+            file = leak.get("File", "unknown")
             try:
-                leaks = json.loads(result.stdout)
-                if isinstance(leaks, dict):
-                    leaks = [leaks]
-                for leak in leaks:
-                    severity = self._map_severity(leak.get("severity", ""))
-                    findings.append({
-                        "tool": self.name,
-                        "title": f"Secret leaked: {leak.get('rule', 'unknown')}",
-                        "severity": severity,
-                        "description": f"Secret detected: {leak.get('description', 'No description')}. Entropy: {leak.get('entropy', 'N/A')}",
-                        "location": f"{leak.get('file', 'unknown')}:{leak.get('startLine', '?')}",
-                        "recommendation": "Rotate the exposed secret immediately and remove it from version history.",
-                        "raw": json.dumps(leak),
-                    })
-            except json.JSONDecodeError:
+                file = str(Path(file).relative_to(path))
+            except ValueError:
                 pass
+            findings.append({
+                "tool": self.name,
+                "title": f"Secret leaked: {leak.get('RuleID', 'unknown')}",
+                "severity": "high",
+                "description": f"Secret detected: {leak.get('Description', 'No description')} Entropy: {leak.get('Entropy', 'N/A')}",
+                "location": f"{file}:{leak.get('StartLine', '?')}",
+                "recommendation": "Rotate the exposed secret immediately and remove it from version history.",
+                "raw": json.dumps(leak),
+            })
 
         if not findings:
             findings.append({
@@ -135,13 +152,3 @@ class GitleaksSecretScan(Tool):
             })
 
         return findings
-
-    def _map_severity(self, sev: str) -> str:
-        sev = sev.lower()
-        if sev in ("critical", "high"):
-            return "critical"
-        if sev == "medium":
-            return "high"
-        if sev == "low":
-            return "medium"
-        return "high"

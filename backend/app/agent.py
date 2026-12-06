@@ -1,7 +1,10 @@
 from __future__ import annotations
+import asyncio
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -64,17 +67,30 @@ async def _call_groq(api_key: str, messages: list[dict]) -> str:
         return data["choices"][0]["message"]["content"] or ""
 
 
+def _remove_tree(path: str) -> None:
+    def _make_writable(func, p, _exc):
+        # Git marks pack files read-only, which blocks deletion on Windows.
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_make_writable)
+
+
 async def _try_clone(target: str) -> tuple[str | None, str | None, str | None, str | None]:
     if not (target.startswith("http") or target.startswith("git@")):
         return None, None, None, None
     tmpdir = tempfile.mkdtemp(prefix="cb_")
     try:
-        result = subprocess.run(
+        result = await asyncio.to_thread(
+            subprocess.run,
             ["git", "clone", "--depth", "1", target, tmpdir],
             capture_output=True, text=True, timeout=60,
         )
         if result.returncode != 0:
-            Path(tmpdir).rmdir()
+            _remove_tree(tmpdir)
             return None, None, None, f"git clone failed: {result.stderr[:200]}"
         manifest = None
         manifest_type = None
@@ -86,9 +102,9 @@ async def _try_clone(target: str) -> tuple[str | None, str | None, str | None, s
                 break
         return tmpdir, manifest, manifest_type, None
     except FileNotFoundError:
-        Path(tmpdir).rmdir(); return None, None, None, "git not installed"
+        _remove_tree(tmpdir); return None, None, None, "git not installed"
     except subprocess.TimeoutExpired:
-        Path(tmpdir).rmdir(); return None, None, None, "clone timed out"
+        _remove_tree(tmpdir); return None, None, None, "clone timed out"
 
 
 async def run_agent_scan(
@@ -135,11 +151,8 @@ async def run_agent_scan(
     store.add_event(scan_id, {"type": "done", "data": {"findings_count": len(all_findings), "iterations": iteration}, "timestamp": time.time()})
     store.update_scan(scan_id, status="completed", findings=all_findings)
 
-    if repo_path and Path(repo_path).exists():
-        try:
-            subprocess.run(f'rmdir /s /q "{repo_path}"', shell=True, capture_output=True, timeout=10)
-        except Exception:
-            pass
+    if repo_path:
+        _remove_tree(repo_path)
 
 
 async def _run_groq_agent(
@@ -195,8 +208,8 @@ async def _run_groq_agent(
                 else:
                     kw = dict(args)
                     kw.setdefault("target", target)
-                    if "repo_path" not in kw and repo_path:
-                        kw["repo_path"] = repo_path
+                    # Only ever scan our own checkout, never a path chosen by the model.
+                    kw["repo_path"] = repo_path or ""
                     try:
                         findings = await tool.run(**kw)
                         for f in findings:
@@ -305,6 +318,9 @@ def _add_clean_finding(scan_id: str, all_findings: list, raw: dict) -> None:
     sev = raw.get("severity", "info")
     if sev not in ("critical", "high", "medium", "low", "info"):
         sev = "info"
+    key = (raw.get("tool") or "agent", raw.get("title") or "Finding", raw.get("location") or "")
+    if any((f["tool"], f["title"], f["location"]) == (key[0][:50], key[1][:200], key[2][:200]) for f in all_findings):
+        return
     fid = raw.get("id", "")
     if not fid:
         import hashlib

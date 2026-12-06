@@ -1,5 +1,7 @@
 from __future__ import annotations
+import asyncio
 import json
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -38,19 +40,15 @@ class OSVDependencyScan(Tool):
     def _parse_requirements_txt(self, content: str) -> list[dict]:
         pkgs = []
         for line in content.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or line.startswith("-"):
+            line = line.split("#")[0].split(";")[0].strip()
+            if not line or line.startswith("-"):
                 continue
-            parts = line.split("#")[0].strip()
-            if "==" in parts:
-                name, version = parts.split("==", 1)
-                pkgs.append({"name": name.strip().lower(), "version": version.strip()})
-            elif ">=" in parts or "<=" in parts or ">" in parts or "<" in parts:
-                for sep in [">=", "<=", ">", "<", "!=", "~="]:
-                    if sep in parts:
-                        name, _ = parts.split(sep, 1)
-                        pkgs.append({"name": name.strip().lower(), "version": "unknown"})
-                        break
+            m = re.match(r"([A-Za-z0-9._-]+)\s*(?:\[[^\]]*\])?\s*(.*)", line)
+            if not m:
+                continue
+            pin = re.match(r"(?:==|>=|~=)\s*([0-9][A-Za-z0-9.+!-]*)", m.group(2))
+            # For ">=" and "~=" this checks the lowest version the file allows.
+            pkgs.append({"name": m.group(1).lower(), "version": pin.group(1) if pin else "unknown"})
         return pkgs
 
     def _parse_package_json(self, content: str) -> list[dict]:
@@ -60,10 +58,9 @@ class OSVDependencyScan(Tool):
         except json.JSONDecodeError:
             return pkgs
         for section in ("dependencies", "devDependencies"):
-            deps = data.get(section, {})
-            for name, version in deps.items():
-                v = version.lstrip("^~>=<!")
-                pkgs.append({"name": name, "version": v})
+            for name, spec in data.get(section, {}).items():
+                m = re.match(r"[\^~>=v\s]*(\d+\.\d+\.\d+[A-Za-z0-9.+-]*)", str(spec))
+                pkgs.append({"name": name, "version": m.group(1) if m else "unknown"})
         return pkgs
 
     async def run(self, target: str, **kwargs: Any) -> list[dict]:
@@ -97,48 +94,60 @@ class OSVDependencyScan(Tool):
                 "raw": "",
             }]
 
-        query = {"queries": []}
-        for pkg in packages:
-            entry = {"package": {"name": pkg["name"], "ecosystem": "PyPI" if manifest_type == "requirements.txt" else "npm"}}
-            if pkg["version"] and pkg["version"] != "unknown":
-                entry["version"] = pkg["version"]
-            query["queries"].append(entry)
-
+        ecosystem = "PyPI" if manifest_type == "requirements.txt" else "npm"
+        # Without a version OSV returns every advisory ever filed, so skip those.
+        pinned = [p for p in packages if p["version"] != "unknown"]
+        skipped = len(packages) - len(pinned)
+        query = {"queries": [
+            {"package": {"name": p["name"], "ecosystem": ecosystem}, "version": p["version"]}
+            for p in pinned[:1000]
+        ]}
         if not query["queries"]:
             return [{
                 "tool": self.name,
-                "title": "No dependencies found in manifest",
+                "title": "No versioned dependencies in manifest",
                 "severity": "info",
-                "description": "Could not parse any dependencies from the provided manifest.",
+                "description": f"{len(packages)} dependencies found but none has a version, so none was checked.",
                 "location": manifest_type,
-                "recommendation": "Ensure the manifest contains valid dependency entries.",
+                "recommendation": "Pin dependency versions.",
                 "raw": "",
             }]
 
-        query["queries"] = query["queries"][:50]
-
-        findings = []
         async with httpx.AsyncClient(timeout=30) as client:
             try:
                 resp = await client.post("https://api.osv.dev/v1/querybatch", json=query)
                 resp.raise_for_status()
-                results = resp.json()
+                results = resp.json()["results"]
+                ids = list(dict.fromkeys(v["id"] for r in results for v in r.get("vulns", [])))
+                limit = asyncio.Semaphore(10)
+
+                async def fetch(vuln_id: str) -> dict:
+                    async with limit:
+                        try:
+                            r = await client.get(f"https://api.osv.dev/v1/vulns/{vuln_id}")
+                            r.raise_for_status()
+                            return r.json()
+                        except Exception:
+                            return {"id": vuln_id}
+
+                details = dict(zip(ids, await asyncio.gather(*(fetch(i) for i in ids))))
             except Exception as e:
                 return [{
                     "tool": self.name,
                     "title": "OSV API query failed",
                     "severity": "info",
-                    "description": f"Failed to query OSV.dev API: {e}",
+                    "description": f"Failed to query OSV.dev, dependencies were NOT checked: {e}",
                     "location": "",
                     "recommendation": "Check network connectivity and try again.",
                     "raw": str(e),
                 }]
 
+        findings = []
         for i, q in enumerate(query["queries"]):
             pkg_name = q["package"]["name"]
-            pkg_version = q.get("version", "latest")
-            vulns = results.get("results", [{}])[i].get("vulnerabilities", []) if i < len(results.get("results", [])) else []
-            for vuln in vulns:
+            pkg_version = q["version"]
+            for ref in results[i].get("vulns", []) if i < len(results) else []:
+                vuln = details[ref["id"]]
                 vuln_id = vuln.get("id", "unknown")
                 summary = vuln.get("summary", "No summary available")
                 severity = self._map_severity(vuln)
@@ -158,7 +167,7 @@ class OSVDependencyScan(Tool):
                 "tool": self.name,
                 "title": "No known vulnerabilities found",
                 "severity": "info",
-                "description": f"Scanned {len(packages)} dependencies, no CVEs found in OSV database.",
+                "description": f"Checked {len(query['queries'])} dependencies, no advisories found in OSV. Skipped {skipped} without a version.",
                 "location": manifest_type,
                 "recommendation": "Continue monitoring with regular scans.",
                 "raw": "",

@@ -70,12 +70,17 @@ function ScanPage() {
             title: data.data.title,
             severity: data.data.severity,
             location: data.data.location || "",
+            chainsTo: data.data.chainsTo || [],
             description: data.data.description || "",
             recommendation: data.data.recommendation || "",
             tool: data.data.tool,
             timestamp: t,
           };
-          setFindings((prev) => [...prev, f]);
+          setFindings((prev) =>
+            prev.some((x) => x.id === f.id)
+              ? prev.map((x) => (x.id === f.id ? f : x))
+              : [...prev, f],
+          );
           setSelected((cur) => cur ?? f.id);
           setLog((prev) => [...prev, { t, kind: "result", text: `FINDING [${data.data.severity}] ${data.data.title}` }]);
         } else if (data.type === "done") {
